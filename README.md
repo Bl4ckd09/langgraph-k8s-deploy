@@ -13,7 +13,27 @@ There are no API keys. The first deploy downloads the images and a 1.1 GB model
 file, pinned to a commit and checked against its SHA-256. One `terraform apply`
 creates the kind cluster, loads the image, and waits for every pod to be ready.
 
-## Measured results
+## One request, traced
+
+![Jaeger trace of one invoke request. The model call takes almost all of the 3.81 seconds.](docs/trace.png)
+
+This is "I ran 26.2 miles. How many kilometres is that?" on a laptop CPU. The
+model call took 3.80 s of the 3.81 s, read 371 tokens and wrote 37. The
+calculation itself (`act`) took 0.1 ms.
+
+| Measurement, with the model and Jaeger deployed | Value |
+|---|---|
+| Ten questions, one at a time | 10 of 10 handled correctly, nine tool calls and one off-topic question with no tool call |
+| Latency of those ten requests | median 3.2 s, range 0.8 to 4.8 s |
+| First request after a deploy | 9.0 s |
+| `terraform apply` on a GitHub-hosted runner, model download included | 84 s |
+
+Ten questions are a check that it works, not an accuracy score. The laptop is the
+one described below, with 6 CPUs and 7 GB given to the podman VM. On a slow
+connection the first deploy is limited by the download. At about 1 MB/s the model
+file alone took 16 minutes.
+
+## Service latency without the model
 
 These numbers come from a real deployment on the machine described below. Each
 row lists the command that produced it. They were measured before the model and

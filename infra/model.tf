@@ -13,7 +13,7 @@ resource "kubernetes_deployment_v1" "llama_cpp" {
 
   spec {
     replicas                  = 1
-    progress_deadline_seconds = 1200
+    progress_deadline_seconds = 3000
     strategy {
       type = "Recreate"
     }
@@ -98,8 +98,8 @@ resource "kubernetes_deployment_v1" "llama_cpp" {
   wait_for_rollout = true
 
   timeouts {
-    create = "25m"
-    update = "25m"
+    create = "55m"
+    update = "55m"
   }
 }
 
