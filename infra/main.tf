@@ -54,8 +54,11 @@ resource "kubernetes_config_map_v1" "agentsvc" {
   }
 
   data = {
-    APP_VERSION = var.app_version
-    LOG_LEVEL   = var.log_level
+    APP_VERSION                 = var.app_version
+    LOG_LEVEL                   = var.log_level
+    MODEL_URL                   = "http://${kubernetes_service_v1.llama_cpp.metadata[0].name}:8080"
+    MODEL_NAME                  = local.model_name
+    OTEL_EXPORTER_OTLP_ENDPOINT = "http://${kubernetes_service_v1.jaeger.metadata[0].name}:4318"
   }
 }
 
@@ -76,6 +79,9 @@ resource "kubernetes_deployment_v1" "agentsvc" {
 
     template {
       metadata {
+        annotations = {
+          "checksum/config" = sha256(jsonencode(kubernetes_config_map_v1.agentsvc.data))
+        }
         labels = {
           app = "agentsvc"
         }

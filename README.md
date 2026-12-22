@@ -4,14 +4,20 @@ A LangGraph agent service in Python, containerised and deployed to a local
 Kubernetes cluster by Terraform, with a GitHub Actions pipeline that lints,
 tests, deploys, and smoke-tests it on every push.
 
-The service runs with no API keys and no network calls, so the whole pipeline is
-reproducible on a laptop and in CI. One `terraform apply` creates the kind
-cluster, loads the image, and waits for a pod to pass its readiness probe.
+A small open model, Qwen2.5 1.5B Instruct, runs inside the cluster on llama.cpp
+and chooses which tool to call. Python code then does the calculation, so the
+model never produces the final number. OpenTelemetry sends a trace of every
+`/invoke` request to Jaeger in the same cluster.
+
+There are no API keys. The first deploy downloads the images and a 1.1 GB model
+file, pinned to a commit and checked against its SHA-256. One `terraform apply`
+creates the kind cluster, loads the image, and waits for every pod to be ready.
 
 ## Measured results
 
-Both numbers come from a real deployment on the machine described below. Each
-row lists the command that produced it. No number here is estimated.
+These numbers come from a real deployment on the machine described below. Each
+row lists the command that produced it. They were measured before the model and
+Jaeger were added, and they use the rule-based planner.
 
 | Measurement | Value | Command |
 |---|---|---|
@@ -59,6 +65,12 @@ network and framework overhead rather than model inference.
 ## What this repository shows
 
 - A LangGraph `StateGraph` with a conditional edge, wrapped in a FastAPI service.
+- Tool calling against a self-hosted model, with every model reply validated
+  before any tool runs.
+- A visible fallback. If the model is down, slow, or returns an invalid call, the
+  rule-based planner takes over and `steps` says why.
+- OpenTelemetry spans for each graph node and model call, with token counts. The
+  question text is not recorded in spans.
 - An MCP-style JSON-RPC 2.0 endpoint that lists and calls tools.
 - Liveness and readiness probes that mean something. Readiness only passes after
   the graph compiles.
@@ -83,11 +95,22 @@ flowchart LR
       G --> N1[plan] --> N2[act] --> N3[respond]
       N2 --> T[tools]
     end
+    N1 -->|tool choice| M[llama.cpp, Qwen2.5 1.5B]
+    A -->|OTLP| J[Jaeger]
 ```
 
-The `plan` node picks a tool from the question text using deterministic rules.
-When it picks none, the graph skips `act` and goes straight to `respond`. Every
-node appends a line to `steps`, so a caller can read the trace in the response.
+The `plan` node asks the model to pick a tool and its arguments. When it picks
+none, the graph skips `act` and goes straight to `respond`. Every node appends a
+line to `steps`, so a caller can read the path in the response.
+
+Send `"planner": "rules"` to use the original rule-based planner for one request.
+The latency benchmark does this, so it measures the service and not the model.
+
+To see the traces, forward the Jaeger port and open http://localhost:16686:
+
+```bash
+kubectl port-forward -n agentsvc service/jaeger 16686:16686
+```
 
 ## Quick start
 
@@ -126,13 +149,13 @@ export KIND_EXPERIMENTAL_PROVIDER=podman
 |---|---|---|
 | GET | `/healthz` | Liveness. Always 200 while the process runs. |
 | GET | `/readyz` | Readiness. 200 after the graph compiles, else 503. |
-| POST | `/invoke` | Run the agent graph. Returns the answer, the trace, and latency. |
+| POST | `/invoke` | Run the agent graph. Returns the answer, the steps, the planner used, the trace ID, and latency. |
 | POST | `/mcp` | JSON-RPC 2.0. Supports `tools/list` and `tools/call`. |
 
 ```bash
 curl -s localhost:30080/invoke \
   -H 'content-type: application/json' \
-  -d '{"question":"convert 100 km to mi"}'
+  -d '{"question":"How far is 5 kilometres in miles?"}'
 
 curl -s localhost:30080/mcp \
   -H 'content-type: application/json' \
@@ -147,9 +170,9 @@ invalid params. The test suite covers both paths.
 | Path | Contents |
 |---|---|
 | `src/agentsvc/` | Graph, tools, FastAPI app, JSON logging |
-| `tests/` | 20 pytest tests over tools, graph routing, bounds, and every endpoint |
+| `tests/` | 34 pytest tests over tools, model replies, fallbacks, spans, and every endpoint |
 | `Dockerfile` | Two stages, uv for the build, non-root runtime |
-| `infra/` | Terraform: kind cluster, namespace, config map, deployment, Service |
+| `infra/` | Terraform: kind cluster, agent service, model server, Jaeger |
 | `scripts/load-image.sh` | Builds the image and loads it into the kind node |
 | `scripts/smoke.sh` | Endpoint assertions against a running deployment |
 | `scripts/bench.py` | Latency benchmark, standard library only |
@@ -159,9 +182,11 @@ invalid params. The test suite covers both paths.
 
 ## Notes and limitations
 
-- The agent uses a deterministic rule-based planner, not a language model. That
-  keeps CI free, offline, and repeatable. Swapping in a real model means
-  replacing the `plan` node and adding a key.
+- The model is small and runs on CPU. It only chooses between two tools, and no
+  accuracy evaluation has been run. The smoke test checks one question that the
+  rules cannot parse.
+- The model file and the traces are stored in the pods. A pod restart downloads
+  the model again and clears the traces.
 - The image reference is fully qualified as
   `docker.io/library/langgraph-agentsvc:dev` on purpose. podman prefixes
   unqualified tags with `localhost/`, while containerd expands them to

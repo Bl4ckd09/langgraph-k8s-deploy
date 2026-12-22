@@ -7,16 +7,22 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from opentelemetry.context import Context
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .graph import AgentState, get_graph
+from .graph import AgentState, GraphContext, Planner, get_graph
 from .logging_config import configure_logging
 from .tools import TOOLS, ToolError, call_tool
 
@@ -83,6 +89,7 @@ class InvokeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question: QuestionText
+    planner: Planner | None = None
 
 
 class InvokeResponse(BaseModel):
@@ -91,6 +98,9 @@ class InvokeResponse(BaseModel):
     tool_name: str | None
     tool_result: dict[str, Any] | None
     latency_ms: float
+    planner: Planner
+    model: str | None
+    trace_id: str | None
 
 
 class JsonRpcRequest(BaseModel):
@@ -110,9 +120,10 @@ def _jsonrpc_error(request_id: str | int | None, code: int, message: str) -> dic
     }
 
 
-def _initial_state(question: str) -> AgentState:
+def _initial_state(question: str, planner: Planner) -> AgentState:
     return {
         "question": question,
+        "planner": planner,
         "plan": "",
         "tool_name": None,
         "tool_args": None,
@@ -120,6 +131,16 @@ def _initial_state(question: str) -> AgentState:
         "answer": "",
         "steps": [],
     }
+
+
+def _trace_provider() -> TracerProvider | None:
+    endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    if not endpoint:
+        return None
+    provider = TracerProvider(resource=Resource.create({"service.name": "agentsvc"}))
+    exporter = OTLPSpanExporter(endpoint=f"{endpoint.rstrip('/')}/v1/traces")
+    provider.add_span_processor(BatchSpanProcessor(exporter))
+    return provider
 
 
 def create_app() -> FastAPI:
@@ -130,18 +151,29 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.graph_ready = False
+        provider = _trace_provider()
+        app.state.graph_context = GraphContext(
+            model_url=os.getenv("MODEL_URL", ""),
+            model_name=os.getenv("MODEL_NAME") or "qwen2.5-1.5b-instruct",
+            tracer=provider.get_tracer("agentsvc") if provider else NoOpTracer(),
+        )
         app.state.graph = None
         try:
             app.state.graph = get_graph()
             app.state.graph_ready = True
         except Exception:
             LOGGER.exception("graph compilation failed")
-        yield
+        try:
+            yield
+        finally:
+            if provider:
+                provider.shutdown()
 
     app = FastAPI(title="LangGraph Kubernetes Demo", version=app_version, lifespan=lifespan)
     app.add_middleware(RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
     app.state.graph_ready = False
     app.state.graph = None
+    app.state.graph_context = GraphContext()
 
     @app.middleware("http")
     async def request_logging(request: Request, call_next: Any) -> Any:
@@ -150,10 +182,17 @@ def create_app() -> FastAPI:
         started = time.perf_counter()
         status = 500
         try:
-            response = await call_next(request)
-            status = response.status_code
-            response.headers["X-Request-ID"] = request_id
-            return response
+            tracer = app.state.graph_context.tracer
+            trace = (
+                tracer.start_as_current_span("invoke", context=Context(), record_exception=False)
+                if request.method == "POST" and request.url.path == "/invoke"
+                else nullcontext()
+            )
+            with trace:
+                response = await call_next(request)
+                status = response.status_code
+                response.headers["X-Request-ID"] = request_id
+                return response
         finally:
             LOGGER.info(
                 "request",
@@ -177,17 +216,26 @@ def create_app() -> FastAPI:
         return {"status": "ready"}
 
     @app.post("/invoke", response_model=InvokeResponse)
-    async def invoke(body: InvokeRequest) -> InvokeResponse:
+    def invoke(body: InvokeRequest) -> InvokeResponse:
         if not app.state.graph_ready or app.state.graph is None:
             raise HTTPException(status_code=503, detail="Graph is not ready")
+        context: GraphContext = app.state.graph_context
         started = time.perf_counter()
-        result = app.state.graph.invoke(_initial_state(body.question))
+        default: Planner = "model" if context.model_url else "rules"
+        planner = body.planner or default
+        if planner == "model" and not context.model_url:
+            raise HTTPException(status_code=400, detail="Model planner requires MODEL_URL")
+        result = app.state.graph.invoke(_initial_state(body.question, planner), context=context)
+        span_context = get_current_span().get_span_context()
         return InvokeResponse(
             answer=result["answer"],
             steps=result["steps"],
             tool_name=result["tool_name"],
             tool_result=result["tool_result"],
             latency_ms=round((time.perf_counter() - started) * 1000, 3),
+            planner=result["planner"],
+            model=context.model_name if result["planner"] == "model" else None,
+            trace_id=f"{span_context.trace_id:032x}" if span_context.is_valid else None,
         )
 
     @app.post("/mcp")

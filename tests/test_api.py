@@ -8,7 +8,9 @@ from agentsvc.api import create_app
 
 
 @pytest.fixture
-def client() -> Iterator[TestClient]:
+def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    monkeypatch.delenv("MODEL_URL", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
     with TestClient(create_app()) as test_client:
         yield test_client
 
@@ -35,6 +37,29 @@ def test_invoke(client: TestClient) -> None:
     assert body["tool_name"] == "word_count"
     assert body["tool_result"] == {"words": 3, "chars": 13}
     assert body["latency_ms"] >= 0
+    assert body["planner"] == "rules"
+    assert body["model"] is None
+    assert body["trace_id"] is None
+
+
+def test_model_requires_url(client: TestClient) -> None:
+    response = client.post("/invoke", json={"question": "Convert 5 km to mi", "planner": "model"})
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Model planner requires MODEL_URL"}
+
+
+def test_invoke_invalid_planner(client: TestClient) -> None:
+    response = client.post("/invoke", json={"question": "Convert 5 km to mi", "planner": "other"})
+    assert response.status_code == 422
+
+
+def test_invoke_tool_error(client: TestClient) -> None:
+    response = client.post("/invoke", json={"question": "Convert 5 km to c"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["answer"].startswith("Cannot use unit_convert: Supported conversions")
+    assert body["tool_result"] is None
+    assert body["steps"] == ["plan: unit_convert", "act: unit_convert failed", "respond"]
 
 
 def test_invoke_rejects_oversized_question(client: TestClient) -> None:
