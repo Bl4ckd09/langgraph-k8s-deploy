@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -19,10 +18,12 @@ class OfflineTool:
     name: str
     description: str
     input_schema: dict[str, Any]
+    validate: Callable[[dict[str, Any]], None]
     _function: Callable[[dict[str, Any]], dict[str, Any]]
 
     def call(self, args: dict[str, Any]) -> dict[str, Any]:
         """Call the tool with validated arguments."""
+        self.validate(args)
         return self._function(args)
 
 
@@ -33,17 +34,29 @@ def _require_exact_keys(args: dict[str, Any], expected: set[str]) -> None:
         raise ToolError(f"Tool arguments must contain exactly: {', '.join(sorted(expected))}")
 
 
-def _word_count(args: dict[str, Any]) -> dict[str, Any]:
+def _validate_word_count(args: dict[str, Any]) -> None:
     _require_exact_keys(args, {"text"})
     text = args["text"]
     if not isinstance(text, str):
         raise ToolError("text must be a string")
     if len(text) > 4_096:
         raise ToolError("text must contain at most 4096 characters")
+
+
+def _word_count(args: dict[str, Any]) -> dict[str, Any]:
+    text = args["text"]
     return {"words": len(text.split()), "chars": len(text)}
 
 
-def _unit_convert(args: dict[str, Any]) -> dict[str, Any]:
+_CONVERSIONS: dict[tuple[str, str], Callable[[float], float]] = {
+    ("c", "f"): lambda number: (number * 9 / 5) + 32,
+    ("f", "c"): lambda number: (number - 32) * 5 / 9,
+    ("km", "mi"): lambda number: number * 0.621371192237334,
+    ("mi", "km"): lambda number: number * 1.609344,
+}
+
+
+def _validate_unit_convert(args: dict[str, Any]) -> None:
     _require_exact_keys(args, {"value", "from_unit", "to_unit"})
     value = args["value"]
     from_unit = args["from_unit"]
@@ -51,24 +64,20 @@ def _unit_convert(args: dict[str, Any]) -> dict[str, Any]:
 
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ToolError("value must be a number")
-    if not math.isfinite(value) or abs(value) > 1_000_000_000_000:
+    if not -1_000_000_000_000 <= value <= 1_000_000_000_000:
         raise ToolError("value must be finite and within the supported range")
     if not isinstance(from_unit, str) or not isinstance(to_unit, str):
         raise ToolError("from_unit and to_unit must be strings")
 
-    source = from_unit.lower()
-    target = to_unit.lower()
-    conversions: dict[tuple[str, str], Callable[[float], float]] = {
-        ("c", "f"): lambda number: (number * 9 / 5) + 32,
-        ("f", "c"): lambda number: (number - 32) * 5 / 9,
-        ("km", "mi"): lambda number: number * 0.621371192237334,
-        ("mi", "km"): lambda number: number * 1.609344,
-    }
-    conversion = conversions.get((source, target))
-    if conversion is None:
+    if (from_unit.lower(), to_unit.lower()) not in _CONVERSIONS:
         raise ToolError("Supported conversions are c to f, f to c, km to mi, and mi to km")
 
-    return {"value": conversion(float(value)), "unit": target}
+
+def _unit_convert(args: dict[str, Any]) -> dict[str, Any]:
+    source = args["from_unit"].lower()
+    target = args["to_unit"].lower()
+    conversion = _CONVERSIONS[source, target]
+    return {"value": conversion(float(args["value"])), "unit": target}
 
 
 TOOLS: dict[str, OfflineTool] = {
@@ -81,6 +90,7 @@ TOOLS: dict[str, OfflineTool] = {
             "required": ["text"],
             "additionalProperties": False,
         },
+        validate=_validate_word_count,
         _function=_word_count,
     ),
     "unit_convert": OfflineTool(
@@ -100,6 +110,7 @@ TOOLS: dict[str, OfflineTool] = {
             "required": ["value", "from_unit", "to_unit"],
             "additionalProperties": False,
         },
+        validate=_validate_unit_convert,
         _function=_unit_convert,
     ),
 }

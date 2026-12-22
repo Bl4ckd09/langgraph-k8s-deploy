@@ -60,7 +60,7 @@ if ! HTTP_STATUS="$(
         --write-out "%{http_code}" \
         --max-time 30 \
         --header "Content-Type: application/json" \
-        --data '{"question":"how many words are in this sentence"}' \
+        --data '{"question":"how many words are in this sentence","planner":"rules"}' \
         "$BASE_URL/invoke"
 )"; then
     fail "POST /invoke request did not complete"
@@ -82,6 +82,34 @@ if not isinstance(answer, str) or not answer.strip():
 PY
 then
     fail "POST /invoke response did not contain a non-empty answer field"
+fi
+
+if ! curl --silent --show-error --fail \
+    --output "$RESPONSE_FILE" \
+    --max-time 90 \
+    --header "Content-Type: application/json" \
+    --data '{"question":"How far is 5 kilometres in miles?"}' \
+    "$BASE_URL/invoke"; then
+    fail "POST /invoke model request failed"
+fi
+if ! python3 - "$RESPONSE_FILE" <<'PY'
+import json
+import math
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as response_file:
+    body = json.load(response_file)
+print(json.dumps(body))
+if not (
+    body.get("planner") == "model"
+    and body.get("tool_name") == "unit_convert"
+    and math.isclose((body.get("tool_result") or {}).get("value", 0), 3.10686, abs_tol=1e-5)
+    and body.get("trace_id") is not None
+):
+    raise SystemExit(1)
+PY
+then
+    fail "POST /invoke did not return a traced model conversion"
 fi
 
 if ! HTTP_STATUS="$(

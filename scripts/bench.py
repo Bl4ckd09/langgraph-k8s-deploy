@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-REQUEST_BODY = json.dumps({"question": "convert 100 km to mi"}).encode()
+REQUEST_BODY = json.dumps({"question": "convert 100 km to mi", "planner": "rules"}).encode()
 
 
 def positive_int(value: str) -> int:
