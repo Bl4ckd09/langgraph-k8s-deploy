@@ -8,16 +8,25 @@ version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi",
+    "httpx",
     "langgraph",
+    "opentelemetry-exporter-otlp-proto-http",
+    "opentelemetry-sdk",
     "pydantic",
     "uvicorn[standard]",
 ]
 
 [dependency-groups]
 dev = [
-    "httpx",
     "pytest",
     "ruff",
+]
+
+[tool.uv]
+# These releases replace orjson (GHSA-x24x-6cph-g679) with meteorjson.
+constraint-dependencies = [
+    "langgraph-sdk>=0.4.16",
+    "langsmith>=0.16.11",
 ]
 
 [tool.hatch.build.targets.wheel]
